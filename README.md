@@ -1,5 +1,9 @@
 # gsc
 
+[![ci](https://github.com/jparavisini/gsc/actions/workflows/ci.yml/badge.svg)](https://github.com/jparavisini/gsc/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/jparavisini/gsc)](https://github.com/jparavisini/gsc/releases)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Minimal CLI for the Google Search Console API. One binary, service-account auth, raw API JSON on stdout. Built for scripting: pipe to `jq`, call from CI, wrap in agent skills.
 
 The API has four resource groups and this tool covers all of them: sites, sitemaps, search analytics, and URL inspection. Nothing else — no config files, no interactive login, no output formats to learn.
