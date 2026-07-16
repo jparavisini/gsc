@@ -1,4 +1,4 @@
-module github.com/Eikon-Solutions/gsc
+module github.com/jparavisini/gsc
 
 go 1.26.2
 

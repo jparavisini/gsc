@@ -29,9 +29,16 @@ import (
 	"golang.org/x/oauth2/google"
 )
 
-const (
-	apiBase = "https://searchconsole.googleapis.com"
-	scope   = "https://www.googleapis.com/auth/webmasters"
+const scope = "https://www.googleapis.com/auth/webmasters"
+
+// version is set at release time via -ldflags "-X main.version=...".
+var version = "dev"
+
+// Swapped out in tests.
+var (
+	apiBase             = "https://searchconsole.googleapis.com"
+	newClient           = credentialClient
+	stdout    io.Writer = os.Stdout
 )
 
 const usageText = `gsc — Google Search Console CLI
@@ -43,6 +50,7 @@ Usage:
   gsc sitemaps delete <property> <sitemap-url>
   gsc query <property> --start YYYY-MM-DD --end YYYY-MM-DD [flags]
   gsc inspect <property> <url>
+  gsc version
 
 Property is either a URL-prefix property ("https://example.com/") or a
 domain property ("sc-domain:example.com"), exactly as shown in Search Console.
@@ -82,6 +90,8 @@ func main() {
 		err = cmdQuery(ctx, os.Args[2:])
 	case "inspect":
 		err = cmdInspect(ctx, os.Args[2:])
+	case "version", "--version":
+		fmt.Println(version)
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 	default:
@@ -221,7 +231,7 @@ func cmdInspect(ctx context.Context, args []string) error {
 	return emit(out)
 }
 
-func client(ctx context.Context) (*http.Client, error) {
+func credentialClient(ctx context.Context) (*http.Client, error) {
 	var data []byte
 	if inline := os.Getenv("GSC_CREDENTIALS_JSON"); inline != "" {
 		data = []byte(inline)
@@ -247,7 +257,7 @@ func client(ctx context.Context) (*http.Client, error) {
 }
 
 func call(ctx context.Context, method, path string, body any) ([]byte, error) {
-	c, err := client(ctx)
+	c, err := newClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +296,6 @@ func emit(out []byte) error {
 	if len(out) == 0 {
 		return nil
 	}
-	_, err := os.Stdout.Write(append(out, '\n'))
+	_, err := stdout.Write(append(out, '\n'))
 	return err
 }

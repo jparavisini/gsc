@@ -2,13 +2,15 @@
 
 Minimal CLI for the Google Search Console API. One binary, service-account auth, raw API JSON on stdout. Built for scripting: pipe to `jq`, call from CI, wrap in agent skills.
 
+The API has four resource groups and this tool covers all of them: sites, sitemaps, search analytics, and URL inspection. Nothing else — no config files, no interactive login, no output formats to learn.
+
 ## Install
 
 ```bash
-go install github.com/Eikon-Solutions/gsc@latest
-# or from a checkout:
-go build -o gsc .
+go install github.com/jparavisini/gsc@latest
 ```
+
+Or grab a prebuilt binary for macOS, Linux, or Windows from [releases](https://github.com/jparavisini/gsc/releases).
 
 ## Auth
 
@@ -68,3 +70,7 @@ gsc inspect sc-domain:example.com https://example.com/pricing/ \
 
 - **Request indexing.** The GSC UI button has no API. Google's Indexing API only covers `JobPosting`/`BroadcastEvent` pages and is enforced; this tool doesn't touch it.
 - Core Web Vitals, crawl stats, links report, manual actions — not exposed by the API.
+
+## License
+
+[MIT](LICENSE)
