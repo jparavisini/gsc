@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"golang.org/x/oauth2"
@@ -32,7 +33,18 @@ import (
 const scope = "https://www.googleapis.com/auth/webmasters"
 
 // version is set at release time via -ldflags "-X main.version=...".
+// For `go install` builds it falls back to the module version Go embeds.
 var version = "dev"
+
+func resolveVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return version
+}
 
 // Swapped out in tests.
 var (
@@ -91,7 +103,7 @@ func main() {
 	case "inspect":
 		err = cmdInspect(ctx, os.Args[2:])
 	case "version", "--version":
-		fmt.Println(version)
+		fmt.Println(resolveVersion())
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 	default:
