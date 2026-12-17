@@ -45,11 +45,12 @@ gsc query sc-domain:example.com --start 2026-06-01 --end 2026-06-30 \
   --dimensions query,page --limit 5000 \
   --filter page:contains:/blog
 
-# Index status for one URL (quota: 2000/day, 600/min per property)
+# Index status for one URL, or stream newline-delimited URLs from stdin (quota: 2000/day, 600/min per property)
 gsc inspect sc-domain:example.com https://example.com/services/
+cat urls.txt | gsc inspect sc-domain:example.com
 ```
 
-Output is the unmodified API response. Errors go to stderr with exit code 1; `sitemaps submit`/`delete` print a confirmation to stderr and nothing to stdout.
+Output is the unmodified API response (compact NDJSON, one line per URL, when streaming `stdin` into `inspect`). Errors go to `stderr` with exit code `1` (runtime/API/auth) or `2` (usage/flag error). `sitemaps submit`/`delete` are silent when piped or with `-q`/`--quiet` and confirm on `stderr` only on an interactive TTY. Run `gsc <command> --help` for command flags.
 
 ```bash
 # top queries by clicks
@@ -58,6 +59,10 @@ gsc query sc-domain:example.com --start 2026-06-01 --end 2026-06-30 \
 
 # is this page indexed?
 gsc inspect sc-domain:example.com https://example.com/pricing/ \
+  | jq -r .inspectionResult.indexStatusResult.coverageState
+
+# bulk inspect from stdin (reuses one auth session, streams NDJSON)
+cat urls.txt | gsc inspect sc-domain:example.com \
   | jq -r .inspectionResult.indexStatusResult.coverageState
 ```
 
