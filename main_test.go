@@ -13,63 +13,54 @@ import (
 )
 
 type testHarness struct {
+	cli         *cli
 	srv         *httptest.Server
 	stdout      *bytes.Buffer
 	stderr      *bytes.Buffer
 	clientCalls int
 }
 
-// withHarness points the package at a test server (when handler != nil) with
-// isolated stdin/stdout/stderr and non-TTY/non-piped defaults.
+// withHarness builds an isolated cli instance backed by a test server (when
+// handler != nil) with non-TTY/non-piped defaults and no global state mutation.
 func withHarness(t *testing.T, handler http.HandlerFunc) *testHarness {
 	t.Helper()
 	h := &testHarness{
 		stdout: &bytes.Buffer{},
 		stderr: &bytes.Buffer{},
 	}
-	origBase, origClient := apiBase, newClient
-	origIn, origOut, origErr := stdin, stdout, stderr
-	origPiped, origTTY := stdinPiped, stderrIsTTY
-
-	stdin = strings.NewReader("")
-	stdout = h.stdout
-	stderr = h.stderr
-	stdinPiped = func() bool { return false }
-	stderrIsTTY = func() bool { return false }
-
+	h.cli = &cli{
+		stdin:       strings.NewReader(""),
+		stdout:      h.stdout,
+		stderr:      h.stderr,
+		stdinPiped:  func() bool { return false },
+		stderrIsTTY: func() bool { return false },
+	}
 	if handler != nil {
 		h.srv = httptest.NewServer(handler)
-		apiBase = h.srv.URL
-		newClient = func(ctx context.Context) (*http.Client, error) {
+		h.cli.apiBase = h.srv.URL
+		h.cli.newClient = func(ctx context.Context) (*http.Client, error) {
 			h.clientCalls++
 			return h.srv.Client(), nil
 		}
+		t.Cleanup(h.srv.Close)
 	} else {
-		newClient = func(ctx context.Context) (*http.Client, error) {
+		h.cli.newClient = func(ctx context.Context) (*http.Client, error) {
 			h.clientCalls++
 			t.Fatal("unexpected newClient call")
 			return nil, nil
 		}
 	}
-
-	t.Cleanup(func() {
-		if h.srv != nil {
-			h.srv.Close()
-		}
-		apiBase, newClient = origBase, origClient
-		stdin, stdout, stderr = origIn, origOut, origErr
-		stdinPiped, stderrIsTTY = origPiped, origTTY
-	})
 	return h
 }
 
 func TestSitesList(t *testing.T) {
+	t.Parallel()
 	var gotPath, gotMethod string
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotMethod = r.URL.EscapedPath(), r.Method
 		io.WriteString(w, `{"siteEntry":[{"siteUrl":"sc-domain:example.com"}]}`)
 	})
-	if code := run(context.Background(), []string{"sites", "list"}); code != 0 {
+	if code := h.cli.run(context.Background(), []string{"sites", "list"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 	}
 	if gotMethod != http.MethodGet || gotPath != "/webmasters/v3/sites" {
@@ -84,6 +75,7 @@ func TestSitesList(t *testing.T) {
 }
 
 func TestSitesUsageExit2(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"sites"},
 		{"sites", "bogus"},
@@ -91,7 +83,7 @@ func TestSitesUsageExit2(t *testing.T) {
 		{"sites", "--unknown"},
 	} {
 		h := withHarness(t, nil)
-		if code := run(context.Background(), args); code != 2 {
+		if code := h.cli.run(context.Background(), args); code != 2 {
 			t.Errorf("args %v: exit = %d, want 2 (stderr=%q)", args, code, h.stderr.String())
 		}
 		if h.stdout.Len() != 0 {
@@ -101,12 +93,13 @@ func TestSitesUsageExit2(t *testing.T) {
 }
 
 func TestSitemapList(t *testing.T) {
+	t.Parallel()
 	var gotPath, gotMethod string
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotMethod = r.URL.EscapedPath(), r.Method
 		io.WriteString(w, `{"sitemap":[{"path":"https://example.com/sitemap.xml"}]}`)
 	})
-	if code := run(context.Background(), []string{"sitemaps", "list", "sc-domain:example.com"}); code != 0 {
+	if code := h.cli.run(context.Background(), []string{"sitemaps", "list", "sc-domain:example.com"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 	}
 	want := "/webmasters/v3/sites/sc-domain:example.com/sitemaps"
@@ -119,11 +112,12 @@ func TestSitemapList(t *testing.T) {
 }
 
 func TestSitemapSubmitSilentWhenNotTTY(t *testing.T) {
+	t.Parallel()
 	var gotPath, gotMethod string
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotMethod = r.URL.EscapedPath(), r.Method
 	})
-	code := run(context.Background(), []string{
+	code := h.cli.run(context.Background(), []string{
 		"sitemaps", "submit", "https://example.com/", "https://example.com/sitemap.xml",
 	})
 	if code != 0 {
@@ -142,10 +136,12 @@ func TestSitemapSubmitSilentWhenNotTTY(t *testing.T) {
 }
 
 func TestSitemapSubmitAndDeleteTTYAndQuiet(t *testing.T) {
+	t.Parallel()
 	t.Run("submit prints submitted on TTY", func(t *testing.T) {
+		t.Parallel()
 		h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {})
-		stderrIsTTY = func() bool { return true }
-		code := run(context.Background(), []string{
+		h.cli.stderrIsTTY = func() bool { return true }
+		code := h.cli.run(context.Background(), []string{
 			"sitemaps", "submit", "sc-domain:example.com", "https://example.com/sitemap.xml",
 		})
 		if code != 0 {
@@ -161,12 +157,13 @@ func TestSitemapSubmitAndDeleteTTYAndQuiet(t *testing.T) {
 	})
 
 	t.Run("delete prints deleted on TTY", func(t *testing.T) {
+		t.Parallel()
 		var gotMethod string
 		h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 			gotMethod = r.Method
 		})
-		stderrIsTTY = func() bool { return true }
-		code := run(context.Background(), []string{
+		h.cli.stderrIsTTY = func() bool { return true }
+		code := h.cli.run(context.Background(), []string{
 			"sitemaps", "delete", "sc-domain:example.com", "https://example.com/sitemap.xml",
 		})
 		if code != 0 {
@@ -184,13 +181,15 @@ func TestSitemapSubmitAndDeleteTTYAndQuiet(t *testing.T) {
 	for _, args := range [][]string{
 		{"-q", "sitemaps", "submit", "sc-domain:example.com", "https://example.com/sitemap.xml"},
 		{"--quiet", "sitemaps", "submit", "sc-domain:example.com", "https://example.com/sitemap.xml"},
+		{"--quiet=true", "sitemaps", "submit", "sc-domain:example.com", "https://example.com/sitemap.xml"},
 		{"sitemaps", "-q", "submit", "sc-domain:example.com", "https://example.com/sitemap.xml"},
 		{"sitemaps", "submit", "--quiet", "sc-domain:example.com", "https://example.com/sitemap.xml"},
 	} {
 		t.Run("quiet suppresses TTY status "+strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
 			h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {})
-			stderrIsTTY = func() bool { return true }
-			if code := run(context.Background(), args); code != 0 {
+			h.cli.stderrIsTTY = func() bool { return true }
+			if code := h.cli.run(context.Background(), args); code != 0 {
 				t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 			}
 			if h.stderr.Len() != 0 {
@@ -201,13 +200,14 @@ func TestSitemapSubmitAndDeleteTTYAndQuiet(t *testing.T) {
 }
 
 func TestSitemapsStdinStream(t *testing.T) {
+	t.Parallel()
 	var paths []string
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.Method+" "+r.URL.EscapedPath())
 	})
-	stdin = strings.NewReader("https://example.com/a.xml\n\n  https://example.com/b.xml  \n")
+	h.cli.stdin = strings.NewReader("https://example.com/a.xml\n\n  https://example.com/b.xml  \n")
 
-	if code := run(context.Background(), []string{"sitemaps", "submit", "sc-domain:example.com", "-"}); code != 0 {
+	if code := h.cli.run(context.Background(), []string{"sitemaps", "submit", "sc-domain:example.com", "-"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 	}
 	if len(paths) != 2 {
@@ -219,9 +219,9 @@ func TestSitemapsStdinStream(t *testing.T) {
 
 	// Omitted URL argument reads stdin when piped.
 	paths = nil
-	stdin = strings.NewReader("https://example.com/c.xml\n")
-	stdinPiped = func() bool { return true }
-	if code := run(context.Background(), []string{"sitemaps", "delete", "sc-domain:example.com"}); code != 0 {
+	h.cli.stdin = strings.NewReader("https://example.com/c.xml\n")
+	h.cli.stdinPiped = func() bool { return true }
+	if code := h.cli.run(context.Background(), []string{"sitemaps", "delete", "sc-domain:example.com"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 	}
 	if len(paths) != 1 || !strings.HasPrefix(paths[0], "DELETE ") {
@@ -230,6 +230,7 @@ func TestSitemapsStdinStream(t *testing.T) {
 }
 
 func TestSitemapsUsageErrors(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"sitemaps"},
 		{"sitemaps", "list"},
@@ -242,13 +243,14 @@ func TestSitemapsUsageErrors(t *testing.T) {
 		{"sitemaps", "submit", "sc-domain:example.com", "   "},
 	} {
 		h := withHarness(t, nil)
-		if code := run(context.Background(), args); code != 2 {
+		if code := h.cli.run(context.Background(), args); code != 2 {
 			t.Errorf("args %v: exit = %d, want 2 (stderr=%q)", args, code, h.stderr.String())
 		}
 	}
 }
 
 func TestQueryBodyAndInterspersedFlags(t *testing.T) {
+	t.Parallel()
 	cases := map[string][]string{
 		"property first": {
 			"query", "sc-domain:example.com",
@@ -280,12 +282,13 @@ func TestQueryBodyAndInterspersedFlags(t *testing.T) {
 
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			var got map[string]any
 			h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 				json.NewDecoder(r.Body).Decode(&got)
 				io.WriteString(w, `{"rows":[]}`)
 			})
-			if code := run(context.Background(), args); code != 0 {
+			if code := h.cli.run(context.Background(), args); code != 0 {
 				t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 			}
 			if got["startDate"] != "2026-06-01" || got["endDate"] != "2026-06-30" {
@@ -318,12 +321,13 @@ func TestQueryBodyAndInterspersedFlags(t *testing.T) {
 }
 
 func TestQueryFilterExpressionWithColons(t *testing.T) {
+	t.Parallel()
 	var got map[string]any
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&got)
 		io.WriteString(w, `{"rows":[]}`)
 	})
-	code := run(context.Background(), []string{
+	code := h.cli.run(context.Background(), []string{
 		"query", "sc-domain:example.com",
 		"--start", "2026-06-01", "--end", "2026-06-30",
 		"--filter", "page:equals:https://example.com/pricing/",
@@ -339,6 +343,7 @@ func TestQueryFilterExpressionWithColons(t *testing.T) {
 }
 
 func TestQueryValidationExit2(t *testing.T) {
+	t.Parallel()
 	cases := map[string][]string{
 		"missing property":   {"query", "--start", "2026-01-01", "--end", "2026-01-31"},
 		"empty property":     {"query", "", "--start", "2026-01-01", "--end", "2026-01-31"},
@@ -365,8 +370,9 @@ func TestQueryValidationExit2(t *testing.T) {
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := withHarness(t, nil)
-			if code := run(context.Background(), args); code != 2 {
+			if code := h.cli.run(context.Background(), args); code != 2 {
 				t.Errorf("exit = %d, want 2 (stderr=%q)", code, h.stderr.String())
 			}
 			if h.stdout.Len() != 0 {
@@ -377,6 +383,7 @@ func TestQueryValidationExit2(t *testing.T) {
 }
 
 func TestInspectBody(t *testing.T) {
+	t.Parallel()
 	var got map[string]any
 	var gotPath string
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -384,7 +391,7 @@ func TestInspectBody(t *testing.T) {
 		json.NewDecoder(r.Body).Decode(&got)
 		io.WriteString(w, `{"inspectionResult":{}}`)
 	})
-	code := run(context.Background(), []string{
+	code := h.cli.run(context.Background(), []string{
 		"inspect", "sc-domain:example.com", "https://example.com/pricing/",
 	})
 	if code != 0 {
@@ -399,15 +406,16 @@ func TestInspectBody(t *testing.T) {
 }
 
 func TestInspectStdinNDJSONAndReuse(t *testing.T) {
+	t.Parallel()
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		json.NewDecoder(r.Body).Decode(&body)
 		// Return multi-line pretty JSON to verify NDJSON compaction.
 		io.WriteString(w, "{\n  \"url\": \""+body["inspectionUrl"]+"\"\n}\n")
 	})
-	stdin = strings.NewReader("https://example.com/a\n\nhttps://example.com/b\n")
+	h.cli.stdin = strings.NewReader("https://example.com/a\n\nhttps://example.com/b\n")
 
-	if code := run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"}); code != 0 {
+	if code := h.cli.run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 	}
 	lines := strings.Split(strings.TrimSuffix(h.stdout.String(), "\n"), "\n")
@@ -423,14 +431,16 @@ func TestInspectStdinNDJSONAndReuse(t *testing.T) {
 }
 
 func TestInspectPipedAndEmptyStdin(t *testing.T) {
+	t.Parallel()
 	t.Run("piped stdin omits dash", func(t *testing.T) {
+		t.Parallel()
 		h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, `{"inspectionResult":{"ok":true}}`)
 		})
-		stdin = strings.NewReader("https://example.com/a\n")
-		stdinPiped = func() bool { return true }
+		h.cli.stdin = strings.NewReader("https://example.com/a\n")
+		h.cli.stdinPiped = func() bool { return true }
 
-		if code := run(context.Background(), []string{"inspect", "sc-domain:example.com"}); code != 0 {
+		if code := h.cli.run(context.Background(), []string{"inspect", "sc-domain:example.com"}); code != 0 {
 			t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 		}
 		if strings.TrimSpace(h.stdout.String()) != `{"inspectionResult":{"ok":true}}` {
@@ -439,9 +449,10 @@ func TestInspectPipedAndEmptyStdin(t *testing.T) {
 	})
 
 	t.Run("empty stdin succeeds without calling client", func(t *testing.T) {
+		t.Parallel()
 		h := withHarness(t, nil)
-		stdin = strings.NewReader("   \n\n")
-		if code := run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"}); code != 0 {
+		h.cli.stdin = strings.NewReader("   \n\n")
+		if code := h.cli.run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"}); code != 0 {
 			t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 		}
 		if h.stdout.Len() != 0 || h.stderr.Len() != 0 {
@@ -450,6 +461,7 @@ func TestInspectPipedAndEmptyStdin(t *testing.T) {
 	})
 
 	t.Run("fails fast on first API error mid-stream", func(t *testing.T) {
+		t.Parallel()
 		calls := 0
 		h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 			calls++
@@ -460,8 +472,8 @@ func TestInspectPipedAndEmptyStdin(t *testing.T) {
 			}
 			io.WriteString(w, `{"ok":true}`)
 		})
-		stdin = strings.NewReader("https://example.com/1\nhttps://example.com/2\nhttps://example.com/3\n")
-		code := run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"})
+		h.cli.stdin = strings.NewReader("https://example.com/1\nhttps://example.com/2\nhttps://example.com/3\n")
+		code := h.cli.run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"})
 		if code != 1 {
 			t.Fatalf("exit = %d, want 1", code)
 		}
@@ -474,21 +486,22 @@ func TestInspectPipedAndEmptyStdin(t *testing.T) {
 	})
 
 	t.Run("stops cleanly on broken pipe without wasting calls", func(t *testing.T) {
+		t.Parallel()
 		calls := 0
 		h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 			calls++
 			io.WriteString(w, `{"ok":true}`)
 		})
 		writes := 0
-		stdout = writerFunc(func(p []byte) (int, error) {
+		h.cli.stdout = writerFunc(func(p []byte) (int, error) {
 			writes++
 			if writes > 1 {
 				return 0, syscall.EPIPE
 			}
 			return h.stdout.Write(p)
 		})
-		stdin = strings.NewReader("https://example.com/1\nhttps://example.com/2\nhttps://example.com/3\n")
-		if code := run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"}); code != 0 {
+		h.cli.stdin = strings.NewReader("https://example.com/1\nhttps://example.com/2\nhttps://example.com/3\n")
+		if code := h.cli.run(context.Background(), []string{"inspect", "sc-domain:example.com", "-"}); code != 0 {
 			t.Fatalf("exit = %d, want 0 on EPIPE (stderr=%q)", code, h.stderr.String())
 		}
 		if h.stderr.Len() != 0 {
@@ -505,6 +518,7 @@ type writerFunc func([]byte) (int, error)
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func TestInspectUsageExit2(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{
 		{"inspect"},
 		{"inspect", "only-one-arg"},
@@ -513,13 +527,14 @@ func TestInspectUsageExit2(t *testing.T) {
 		{"inspect", "sc-domain:example.com", "   "},
 	} {
 		h := withHarness(t, nil)
-		if code := run(context.Background(), args); code != 2 {
+		if code := h.cli.run(context.Background(), args); code != 2 {
 			t.Errorf("args %v: exit = %d, want 2 (stderr=%q)", args, code, h.stderr.String())
 		}
 	}
 }
 
 func TestHelpVersionAndGlobalFlags(t *testing.T) {
+	t.Parallel()
 	helpCases := [][]string{
 		{"-h"},
 		{"--help"},
@@ -543,8 +558,9 @@ func TestHelpVersionAndGlobalFlags(t *testing.T) {
 	}
 	for _, args := range helpCases {
 		t.Run("help "+strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
 			h := withHarness(t, nil)
-			if code := run(context.Background(), args); code != 0 {
+			if code := h.cli.run(context.Background(), args); code != 0 {
 				t.Errorf("exit = %d, want 0 (stderr=%q)", code, h.stderr.String())
 			}
 			if !strings.Contains(h.stdout.String(), "Usage:") {
@@ -558,7 +574,7 @@ func TestHelpVersionAndGlobalFlags(t *testing.T) {
 
 	for _, args := range [][]string{{"version"}, {"--version"}, {"-q", "--version"}, {"version", "-q"}, {"version", "--quiet"}} {
 		h := withHarness(t, nil)
-		if code := run(context.Background(), args); code != 0 {
+		if code := h.cli.run(context.Background(), args); code != 0 {
 			t.Errorf("args %v: exit = %d, want 0 (stderr=%q)", args, code, h.stderr.String())
 		}
 		if strings.TrimSpace(h.stdout.String()) == "" {
@@ -571,7 +587,7 @@ func TestHelpVersionAndGlobalFlags(t *testing.T) {
 
 	for _, args := range [][]string{{"help", "-q"}, {"help", "--quiet", "query"}} {
 		h := withHarness(t, nil)
-		if code := run(context.Background(), args); code != 0 {
+		if code := h.cli.run(context.Background(), args); code != 0 {
 			t.Errorf("args %v: exit = %d, want 0 (stderr=%q)", args, code, h.stderr.String())
 		}
 		if !strings.Contains(h.stdout.String(), "Usage:") {
@@ -584,10 +600,11 @@ func TestHelpVersionAndGlobalFlags(t *testing.T) {
 
 	// Global "--" passes through to command dispatch.
 	t.Run("global double-dash", func(t *testing.T) {
+		t.Parallel()
 		h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, `{"siteEntry":[]}`)
 		})
-		if code := run(context.Background(), []string{"--", "sites", "list"}); code != 0 {
+		if code := h.cli.run(context.Background(), []string{"--", "sites", "list"}); code != 0 {
 			t.Fatalf("exit = %d, stderr = %q", code, h.stderr.String())
 		}
 	})
@@ -605,18 +622,19 @@ func TestHelpVersionAndGlobalFlags(t *testing.T) {
 		{"help", "sites", "extra"},
 	} {
 		h := withHarness(t, nil)
-		if code := run(context.Background(), args); code != 2 {
+		if code := h.cli.run(context.Background(), args); code != 2 {
 			t.Errorf("args %v: exit = %d, want 2 (stderr=%q)", args, code, h.stderr.String())
 		}
 	}
 }
 
 func TestAPIErrorSurfacedExit1(t *testing.T) {
+	t.Parallel()
 	h := withHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, `{"error":{"message":"User does not have sufficient permission"}}`)
 	})
-	code := run(context.Background(), []string{"sites", "list"})
+	code := h.cli.run(context.Background(), []string{"sites", "list"})
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}

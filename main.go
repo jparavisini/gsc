@@ -51,17 +51,37 @@ func resolveVersion() string {
 	return version
 }
 
-// Swapped out in tests.
-var (
-	apiBase               = "https://searchconsole.googleapis.com"
-	newClient             = credentialClient
-	stdin       io.Reader = os.Stdin
-	stdout      io.Writer = os.Stdout
-	stderr      io.Writer = os.Stderr
-	stdinPiped            = defaultStdinPiped
-	stderrIsTTY           = defaultStderrIsTTY
-)
+// cli holds the runtime dependencies and per-invocation state for one CLI run,
+// keeping tests isolated and lazily reusing one authenticated HTTP client
+// across multi-URL stdin streams.
+type cli struct {
+	apiBase     string
+	newClient   func(context.Context) (*http.Client, error)
+	client      *http.Client
+	stdin       io.Reader
+	stdout      io.Writer
+	stderr      io.Writer
+	stdinPiped  func() bool
+	stderrIsTTY func() bool
+	quiet       bool
+}
 
+func defaultCLI() *cli {
+	return &cli{
+		apiBase:     "https://searchconsole.googleapis.com",
+		newClient:   credentialClient,
+		stdin:       os.Stdin,
+		stdout:      os.Stdout,
+		stderr:      os.Stderr,
+		stdinPiped:  defaultStdinPiped,
+		stderrIsTTY: defaultStderrIsTTY,
+	}
+}
+
+// defaultStdinPiped reports whether stdin is a pipe or redirected file rather
+// than a character device. Checking ModeCharDevice == 0 intentionally excludes
+// both interactive TTYs and /dev/null so forgetting a required URL argument in
+// CI or tests exits 2 instead of silently reading zero lines.
 func defaultStdinPiped() bool {
 	fi, err := os.Stdin.Stat()
 	if err != nil {
@@ -90,8 +110,12 @@ func errUsage(format string, args ...any) error {
 	return usageError{err: fmt.Errorf(format, args...)}
 }
 
-// errBrokenPipe signals that stdout closed downstream (e.g. piped to head).
-var errBrokenPipe = errors.New("broken pipe")
+var (
+	// errHelp signals that a subcommand received -h/--help so run prints its usage.
+	errHelp = errors.New("help")
+	// errBrokenPipe signals that stdout closed downstream (e.g. piped to head).
+	errBrokenPipe = errors.New("broken pipe")
+)
 
 // Single source of truth for allowed query parameter values.
 var (
@@ -209,78 +233,65 @@ var commandUsages = map[string]string{
 	"help":     usageText,
 }
 
-type runOptions struct {
-	quiet bool
-}
-
 func main() {
-	os.Exit(run(context.Background(), os.Args[1:]))
+	os.Exit(defaultCLI().run(context.Background(), os.Args[1:]))
 }
 
-func run(ctx context.Context, args []string) int {
-	opts := runOptions{}
-
-	// Parse leading global flags before the subcommand.
-	for len(args) > 0 {
-		arg := args[0]
-		if arg == "--" {
-			args = args[1:]
-			break
-		}
-		switch arg {
-		case "-h", "--help":
-			fmt.Fprint(stdout, usageText)
+func (c *cli) run(ctx context.Context, args []string) int {
+	gfs := c.newFlagSet("gsc")
+	showVersion := gfs.Bool("version", false, "")
+	if err := gfs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(c.stdout, usageText)
 			return 0
-		case "--version":
-			if len(args) > 1 {
-				fmt.Fprintf(stderr, "gsc: version takes no arguments\n")
-				return 2
-			}
-			fmt.Fprintln(stdout, resolveVersion())
-			return 0
-		case "-q", "--quiet":
-			opts.quiet = true
-			args = args[1:]
-		default:
-			if strings.HasPrefix(arg, "-") {
-				fmt.Fprintf(stderr, "gsc: unknown flag %q\n\n%s", arg, usageText)
-				return 2
-			}
-			goto dispatch
 		}
+		fmt.Fprintf(c.stderr, "gsc: %v\n\n%s", err, usageText)
+		return 2
+	}
+	if *showVersion {
+		if gfs.NArg() != 0 {
+			fmt.Fprintln(c.stderr, "gsc: version takes no arguments")
+			return 2
+		}
+		fmt.Fprintln(c.stdout, resolveVersion())
+		return 0
 	}
 
-dispatch:
-	if len(args) == 0 {
-		fmt.Fprint(stderr, usageText)
+	rest := gfs.Args()
+	if len(rest) == 0 {
+		fmt.Fprint(c.stderr, usageText)
 		return 2
 	}
 
-	cmd, rest := args[0], args[1:]
+	cmd, cmdArgs := rest[0], rest[1:]
 	var err error
 	switch cmd {
 	case "sites":
-		err = cmdSites(ctx, rest, opts)
+		err = c.cmdSites(ctx, cmdArgs)
 	case "sitemaps":
-		err = cmdSitemaps(ctx, rest, opts)
+		err = c.cmdSitemaps(ctx, cmdArgs)
 	case "query":
-		err = cmdQuery(ctx, rest, opts)
+		err = c.cmdQuery(ctx, cmdArgs)
 	case "inspect":
-		err = cmdInspect(ctx, rest, opts)
+		err = c.cmdInspect(ctx, cmdArgs)
 	case "version":
-		err = cmdVersion(rest, opts)
+		err = c.cmdVersion(cmdArgs)
 	case "help":
-		err = cmdHelp(rest, opts)
+		err = c.cmdHelp(cmdArgs)
 	default:
-		fmt.Fprintf(stderr, "gsc: unknown command %q\n\n%s", cmd, usageText)
+		fmt.Fprintf(c.stderr, "gsc: unknown command %q\n\n%s", cmd, usageText)
 		return 2
 	}
 
 	if err != nil {
+		if errors.Is(err, errHelp) {
+			fmt.Fprint(c.stdout, commandUsages[cmd])
+			return 0
+		}
 		if errors.Is(err, errBrokenPipe) {
 			return 0
 		}
-		fmt.Fprintln(stderr, "gsc:", err)
+		fmt.Fprintln(c.stderr, "gsc:", err)
 		var ue usageError
 		if errors.As(err, &ue) {
 			return 2
@@ -290,31 +301,25 @@ dispatch:
 	return 0
 }
 
-func cmdVersion(args []string, opts runOptions) error {
-	fs := newFlagSet("version", &opts.quiet)
-	pos, help, err := parseArgs(fs, args)
+func (c *cli) cmdVersion(args []string) error {
+	pos, err := parseArgs(c.newFlagSet("version"), args)
 	if err != nil {
 		return err
-	}
-	if help {
-		fmt.Fprint(stdout, versionUsage)
-		return nil
 	}
 	if len(pos) != 0 {
 		return errUsage("version: unexpected argument %q", pos[0])
 	}
-	fmt.Fprintln(stdout, resolveVersion())
+	fmt.Fprintln(c.stdout, resolveVersion())
 	return nil
 }
 
-func cmdHelp(args []string, opts runOptions) error {
-	fs := newFlagSet("help", &opts.quiet)
-	pos, help, err := parseArgs(fs, args)
+func (c *cli) cmdHelp(args []string) error {
+	pos, err := parseArgs(c.newFlagSet("help"), args)
 	if err != nil {
 		return err
 	}
-	if help || len(pos) == 0 {
-		fmt.Fprint(stdout, usageText)
+	if len(pos) == 0 {
+		fmt.Fprint(c.stdout, usageText)
 		return nil
 	}
 	if len(pos) > 1 {
@@ -324,43 +329,33 @@ func cmdHelp(args []string, opts runOptions) error {
 	if !ok {
 		return errUsage("help: unknown command %q", pos[0])
 	}
-	fmt.Fprint(stdout, u)
+	fmt.Fprint(c.stdout, u)
 	return nil
 }
 
-func cmdSites(ctx context.Context, args []string, opts runOptions) error {
-	fs := newFlagSet("sites", &opts.quiet)
-	pos, help, err := parseArgs(fs, args)
+func (c *cli) cmdSites(ctx context.Context, args []string) error {
+	pos, err := parseArgs(c.newFlagSet("sites"), args)
 	if err != nil {
 		return err
-	}
-	if help {
-		fmt.Fprint(stdout, sitesUsage)
-		return nil
 	}
 	if len(pos) != 1 || pos[0] != "list" {
 		return errUsage("usage: gsc sites list")
 	}
-	out, err := call(ctx, http.MethodGet, "/webmasters/v3/sites", nil)
+	out, err := c.call(ctx, http.MethodGet, "/webmasters/v3/sites", nil)
 	if err != nil {
 		return err
 	}
-	return emit(out)
+	return c.emit(out, false)
 }
 
-func cmdSitemaps(ctx context.Context, args []string, opts runOptions) error {
-	fs := newFlagSet("sitemaps", &opts.quiet)
-	pos, help, err := parseArgs(fs, args)
+func (c *cli) cmdSitemaps(ctx context.Context, args []string) error {
+	pos, err := parseArgs(c.newFlagSet("sitemaps"), args)
 	if err != nil {
 		return err
 	}
-	if help {
-		fmt.Fprint(stdout, sitemapsUsage)
-		return nil
-	}
-	usage := errUsage("usage: gsc sitemaps list|submit|delete <property> [sitemap-url|-]")
+	const usageMsg = "usage: gsc sitemaps list|submit|delete <property> [sitemap-url|-]"
 	if len(pos) < 2 {
-		return usage
+		return errUsage("%s", usageMsg)
 	}
 	sub, property := pos[0], pos[1]
 	if strings.TrimSpace(property) == "" {
@@ -371,78 +366,36 @@ func cmdSitemaps(ctx context.Context, args []string, opts runOptions) error {
 	switch sub {
 	case "list":
 		if len(pos) != 2 {
-			return usage
+			return errUsage("%s", usageMsg)
 		}
-		out, err := call(ctx, http.MethodGet, base, nil)
+		out, err := c.call(ctx, http.MethodGet, base, nil)
 		if err != nil {
 			return err
 		}
-		return emit(out)
+		return c.emit(out, false)
 
 	case "submit", "delete":
-		var fromStdin bool
-		var singleSitemap string
-		switch len(pos) {
-		case 2:
-			if !stdinPiped() {
-				return usage
-			}
-			fromStdin = true
-		case 3:
-			if pos[2] == "-" {
-				fromStdin = true
-			} else {
-				if strings.TrimSpace(pos[2]) == "" {
-					return errUsage("sitemaps %s: sitemap URL cannot be empty", sub)
-				}
-				singleSitemap = pos[2]
-			}
-		default:
-			return usage
-		}
-
 		method := http.MethodPut
 		past := "submitted"
 		if sub == "delete" {
 			method = http.MethodDelete
 			past = "deleted"
 		}
-
-		submitOne := func(c *http.Client, sitemap string) error {
-			if _, err := doCall(ctx, c, method, base+"/"+url.PathEscape(sitemap), nil); err != nil {
-				return err
-			}
-			if !opts.quiet && stderrIsTTY() {
-				fmt.Fprintf(stderr, "gsc: %s %s on %s\n", past, sitemap, property)
-			}
-			return nil
-		}
-
-		if !fromStdin {
-			c, err := newClient(ctx)
-			if err != nil {
-				return err
-			}
-			return submitOne(c, singleSitemap)
-		}
-
-		var c *http.Client
-		return forEachStdinLine(func(sitemap string) error {
-			if c == nil {
-				var err error
-				c, err = newClient(ctx)
-				if err != nil {
-					return err
+		return c.forEachTarget(pos[2:], usageMsg, "sitemaps "+sub+": sitemap URL", func(sitemap string, streaming bool) error {
+			if _, err := c.call(ctx, method, base+"/"+url.PathEscape(sitemap), nil); err != nil {
+				if streaming {
+					return fmt.Errorf("sitemaps %s %s: %w", sub, sitemap, err)
 				}
+				return err
 			}
-			if err := submitOne(c, sitemap); err != nil {
-				return fmt.Errorf("sitemaps %s %s: %w", sub, sitemap, err)
+			if !c.quiet && c.stderrIsTTY() {
+				fmt.Fprintf(c.stderr, "gsc: %s %s on %s\n", past, sitemap, property)
 			}
 			return nil
 		})
 
 	default:
-		return usage
+		return errUsage("%s", usageMsg)
 	}
 }
 
@@ -452,8 +405,8 @@ type filterFlag []string
 func (f *filterFlag) String() string     { return strings.Join(*f, ",") }
 func (f *filterFlag) Set(s string) error { *f = append(*f, s); return nil }
 
-func cmdQuery(ctx context.Context, args []string, opts runOptions) error {
-	fs := newFlagSet("query", &opts.quiet)
+func (c *cli) cmdQuery(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("query")
 	start := fs.String("start", "", "")
 	end := fs.String("end", "", "")
 	dimensions := fs.String("dimensions", "", "")
@@ -464,13 +417,9 @@ func cmdQuery(ctx context.Context, args []string, opts runOptions) error {
 	var filters filterFlag
 	fs.Var(&filters, "filter", "")
 
-	pos, help, err := parseArgs(fs, args)
+	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
-	}
-	if help {
-		fmt.Fprint(stdout, queryUsage)
-		return nil
 	}
 	if len(pos) == 0 {
 		return errUsage("usage: gsc query <property> --start YYYY-MM-DD --end YYYY-MM-DD [flags]")
@@ -550,96 +499,91 @@ func cmdQuery(ctx context.Context, args []string, opts runOptions) error {
 	}
 
 	path := "/webmasters/v3/sites/" + url.PathEscape(property) + "/searchAnalytics/query"
-	out, err := call(ctx, http.MethodPost, path, body)
+	out, err := c.call(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return err
 	}
-	return emit(out)
+	return c.emit(out, false)
 }
 
-func cmdInspect(ctx context.Context, args []string, opts runOptions) error {
-	fs := newFlagSet("inspect", &opts.quiet)
-	pos, help, err := parseArgs(fs, args)
+func (c *cli) cmdInspect(ctx context.Context, args []string) error {
+	pos, err := parseArgs(c.newFlagSet("inspect"), args)
 	if err != nil {
 		return err
 	}
-	if help {
-		fmt.Fprint(stdout, inspectUsage)
-		return nil
+	const usageMsg = "usage: gsc inspect <property> [url|-]"
+	if len(pos) < 1 {
+		return errUsage("%s", usageMsg)
 	}
-
-	var property string
-	var fromStdin bool
-	var singleURL string
-	switch len(pos) {
-	case 1:
-		if !stdinPiped() {
-			return errUsage("usage: gsc inspect <property> [url|-]")
-		}
-		property = pos[0]
-		fromStdin = true
-	case 2:
-		property = pos[0]
-		if pos[1] == "-" {
-			fromStdin = true
-		} else {
-			if strings.TrimSpace(pos[1]) == "" {
-				return errUsage("inspect: url cannot be empty")
-			}
-			singleURL = pos[1]
-		}
-	default:
-		return errUsage("usage: gsc inspect <property> [url|-]")
-	}
+	property := pos[0]
 	if strings.TrimSpace(property) == "" {
 		return errUsage("inspect: property cannot be empty")
 	}
-
-	inspectOne := func(c *http.Client, target string) ([]byte, error) {
-		body := map[string]string{
+	return c.forEachTarget(pos[1:], usageMsg, "inspect: url", func(target string, streaming bool) error {
+		out, err := c.call(ctx, http.MethodPost, "/v1/urlInspection/index:inspect", map[string]string{
 			"siteUrl":       property,
 			"inspectionUrl": target,
-		}
-		return doCall(ctx, c, http.MethodPost, "/v1/urlInspection/index:inspect", body)
-	}
-
-	if !fromStdin {
-		c, err := newClient(ctx)
+		})
 		if err != nil {
-			return err
-		}
-		out, err := inspectOne(c, singleURL)
-		if err != nil {
-			return err
-		}
-		return emit(out)
-	}
-
-	var c *http.Client
-	return forEachStdinLine(func(target string) error {
-		if c == nil {
-			var err error
-			c, err = newClient(ctx)
-			if err != nil {
-				return err
+			if streaming {
+				return fmt.Errorf("inspect %s: %w", target, err)
 			}
+			return err
 		}
-		out, err := inspectOne(c, target)
-		if err != nil {
-			return fmt.Errorf("inspect %s: %w", target, err)
-		}
-		return emitCompact(out)
+		return c.emit(out, streaming)
 	})
 }
 
-func newFlagSet(name string, quiet *bool) *flag.FlagSet {
+// forEachTarget runs fn on either one explicit target argument or each
+// non-blank line from stdin when targetArgs is ["-"] or empty on piped stdin.
+func (c *cli) forEachTarget(targetArgs []string, usageMsg, emptyPrefix string, fn func(target string, streaming bool) error) error {
+	var fromStdin bool
+	var single string
+	switch len(targetArgs) {
+	case 0:
+		if !c.stdinPiped() {
+			return errUsage("%s", usageMsg)
+		}
+		fromStdin = true
+	case 1:
+		if targetArgs[0] == "-" {
+			fromStdin = true
+		} else {
+			if strings.TrimSpace(targetArgs[0]) == "" {
+				return errUsage("%s cannot be empty", emptyPrefix)
+			}
+			single = targetArgs[0]
+		}
+	default:
+		return errUsage("%s", usageMsg)
+	}
+
+	if !fromStdin {
+		return fn(single, false)
+	}
+
+	sc := bufio.NewScanner(c.stdin)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if err := fn(line, true); err != nil {
+			return err
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("reading stdin: %w", err)
+	}
+	return nil
+}
+
+func (c *cli) newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
-	if quiet != nil {
-		fs.BoolVar(quiet, "q", *quiet, "suppress status messages on stderr")
-		fs.BoolVar(quiet, "quiet", *quiet, "suppress status messages on stderr")
-	}
+	fs.BoolVar(&c.quiet, "q", c.quiet, "")
+	fs.BoolVar(&c.quiet, "quiet", c.quiet, "")
 	return fs
 }
 
@@ -648,10 +592,15 @@ type boolFlag interface {
 }
 
 // parseArgs parses flags interspersed with positional arguments, honoring "--"
-// as end-of-options. Returns positional arguments, whether help was requested,
-// or a usageError on invalid flag syntax.
-func parseArgs(fs *flag.FlagSet, args []string) (pos []string, help bool, err error) {
-	var flagArgs []string
+// as end-of-options. Returns positional arguments, errHelp on -h/--help, or a
+// usageError on invalid flag syntax.
+//
+// Arguments are partitioned into flagArgs and positional args before calling
+// fs.Parse rather than looping fs.Parse, because fs.Parse consumes "--"
+// identically whether it is the end-of-options terminator or the value of a
+// preceding flag (such as "--start --").
+func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos, flagArgs []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -689,28 +638,11 @@ func parseArgs(fs *flag.FlagSet, args []string) (pos []string, help bool, err er
 	}
 	if err := fs.Parse(flagArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil, true, nil
+			return nil, errHelp
 		}
-		return nil, false, errUsage("%s: %v", fs.Name(), err)
+		return nil, errUsage("%s: %v", fs.Name(), err)
 	}
-	return pos, false, nil
-}
-
-func forEachStdinLine(fn func(line string) error) error {
-	sc := bufio.NewScanner(stdin)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		if err := fn(line); err != nil {
-			return err
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return fmt.Errorf("reading stdin: %w", err)
-	}
-	return nil
+	return pos, nil
 }
 
 func credentialClient(ctx context.Context) (*http.Client, error) {
@@ -738,15 +670,14 @@ func credentialClient(ctx context.Context) (*http.Client, error) {
 	return oauth2.NewClient(ctx, creds.TokenSource), nil
 }
 
-func call(ctx context.Context, method, path string, body any) ([]byte, error) {
-	c, err := newClient(ctx)
-	if err != nil {
-		return nil, err
+func (c *cli) call(ctx context.Context, method, path string, body any) ([]byte, error) {
+	if c.client == nil {
+		hc, err := c.newClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.client = hc
 	}
-	return doCall(ctx, c, method, path, body)
-}
-
-func doCall(ctx context.Context, c *http.Client, method, path string, body any) ([]byte, error) {
 	var payload io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -755,14 +686,14 @@ func doCall(ctx context.Context, c *http.Client, method, path string, body any) 
 		}
 		payload = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, apiBase+path, payload)
+	req, err := http.NewRequestWithContext(ctx, method, c.apiBase+path, payload)
 	if err != nil {
 		return nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.Do(req)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -781,31 +712,32 @@ func doCall(ctx context.Context, c *http.Client, method, path string, body any) 
 	return out, nil
 }
 
-func emit(out []byte) error {
+// emit writes trimmed response bytes followed by a newline to stdout. When
+// compact is true (stdin NDJSON streaming), JSON is compacted onto one line.
+// EPIPE is translated to errBrokenPipe so piped consumers can close stdout
+// cleanly without triggering error output.
+func (c *cli) emit(out []byte, compact bool) error {
 	out = bytes.TrimSpace(out)
 	if len(out) == 0 {
 		return nil
 	}
-	return writeStdout(append(out[:len(out):len(out)], '\n'))
-}
-
-func emitCompact(out []byte) error {
-	out = bytes.TrimSpace(out)
-	if len(out) == 0 {
-		return nil
+	var payload []byte
+	if compact {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, out); err == nil {
+			buf.WriteByte('\n')
+			payload = buf.Bytes()
+		}
 	}
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, out); err != nil {
-		return emit(out)
+	if payload == nil {
+		// Cap slice capacity to len so append allocates instead of mutating out's backing array.
+		payload = append(out[:len(out):len(out)], '\n')
 	}
-	buf.WriteByte('\n')
-	return writeStdout(buf.Bytes())
-}
-
-func writeStdout(b []byte) error {
-	_, err := stdout.Write(b)
-	if errors.Is(err, syscall.EPIPE) {
-		return errBrokenPipe
+	if _, err := c.stdout.Write(payload); err != nil {
+		if errors.Is(err, syscall.EPIPE) {
+			return errBrokenPipe
+		}
+		return err
 	}
-	return err
+	return nil
 }
